@@ -14,6 +14,10 @@ concurrency:
 # Daily job to run the simple forecast bot
 jobs:
   forecast_job:
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
     steps: # sets up the steps that will be run in order
       # setup repository with all necessary dependencies - keep as is
@@ -29,6 +33,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
       - name: Run bot
+        timeout-minutes: 35
         run: |
           uv run python main.py
         # this reads the environment variables from the github repository.
@@ -44,4 +49,17 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+      - name: Chain next MiniBench run
+        if: ${{ always() && !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SELF_CHAIN != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          started_at=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq '.run_started_at')
+          wait_seconds=$(( $(date -d "$started_at" +%s) + 1200 - $(date +%s) ))
+          if (( wait_seconds > 0 )); then
+            sleep "$wait_seconds"
+          fi
+          gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH"
           

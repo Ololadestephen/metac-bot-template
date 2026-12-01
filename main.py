@@ -3,11 +3,14 @@ import asyncio
 import logging
 import math
 import os
+import re
 from datetime import datetime, timezone
 from typing import Literal
+from urllib.parse import urlparse
 
 import dotenv
 import litellm
+import requests
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -757,6 +760,24 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def _is_closed_forecast_error(error: BaseException) -> bool:
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, requests.HTTPError) and error.response is not None:
+            response = error.response
+            url = urlparse(response.url or "")
+            if response.status_code == 405 and url.hostname in {"www.metaculus.com", "metaculus.com"} and url.path == "/api/questions/forecast/":
+                try:
+                    message = response.json().get("error", "")
+                except (ValueError, AttributeError):
+                    message = ""
+                if isinstance(message, str) and re.fullmatch(r"Question \d+ is already closed to forecasting\s*!?", message):
+                    return True
+        error = error.__cause__
+    return False
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -829,6 +850,13 @@ def main() -> None:
             )
         )
 
+    remaining_reports = []
+    for report in forecast_reports:
+        if isinstance(report, BaseException) and _is_closed_forecast_error(report):
+            logger.info("Skipping question closed before forecast submission: %s", report)
+        else:
+            remaining_reports.append(report)
+    forecast_reports = remaining_reports
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
