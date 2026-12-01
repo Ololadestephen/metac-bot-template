@@ -1,12 +1,15 @@
 import asyncio
 import contextlib
 import io
+import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import litellm
+import requests
 import yaml
 from forecasting_tools import GeneralLlm, MonetaryCostManager
 
@@ -29,8 +32,75 @@ class BotTests(unittest.TestCase):
                     run_step = next(step for step in workflow["jobs"]["forecast_job"]["steps"] if step.get("name") == "Run bot")
                     self.assertEqual(run_step["run"].strip(), "uv run python main.py")
                     self.assertEqual(run_step["env"]["MAX_LLM_COST_USD"], "1.0")
+                    job = workflow["jobs"]["forecast_job"]
+                    self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
+                    self.assertEqual(job["timeout-minutes"], "45")
+                    self.assertEqual(run_step["timeout-minutes"], "35")
+                    chain = job["steps"][-1]
+                    self.assertEqual(chain["name"], "Chain next MiniBench run")
+                    self.assertEqual(chain["if"], "${{ always() && !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SELF_CHAIN != 'false' }}")
+                    self.assertEqual(chain["env"]["GH_TOKEN"], "${{ github.token }}")
+                    self.assertEqual(chain["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
+                    self.assertIn('gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH"', chain["run"])
                 else:
                     self.assertEqual(set(triggers), {"workflow_dispatch"})
+
+    def test_chain_wait_and_dispatch_script(self):
+        path = Path(__file__).parent / ".github/workflows/run_bot_on_tournament.yaml"
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        script = workflow["jobs"]["forecast_job"]["steps"][-1]["run"]
+        stubs = '''
+gh() {
+  if [[ "$1" == api ]]; then
+    printf '2026-11-30T23:30:00Z\\n'
+  else
+    printf 'dispatch: %s\\n' "$*"
+  fi
+}
+date() {
+  if [[ "$1" == -d ]]; then printf '1000\\n'; else printf '%s\\n' "$NOW"; fi
+}
+sleep() { printf 'wait: %s\\n' "$1"; }
+'''
+        for now, wait in ((1100, "wait: 1100"), (2300, None)):
+            with self.subTest(now=now):
+                result = subprocess.run(["bash", "-e", "-o", "pipefail"], input=stubs + script, text=True, capture_output=True, env={**os.environ, "NOW": str(now), "GH_REPO": "owner/repo", "GITHUB_RUN_ID": "123", "DEFAULT_BRANCH": "main"}, check=True)
+                if wait:
+                    self.assertIn(wait, result.stdout)
+                else:
+                    self.assertNotIn("wait:", result.stdout)
+                self.assertIn("dispatch: workflow run run_bot_on_tournament.yaml --ref main", result.stdout)
+
+    @staticmethod
+    def forecast_error(status=405, message="Question 47104 is already closed to forecasting !", url="https://www.metaculus.com/api/questions/forecast/"):
+        response = requests.Response()
+        response.status_code = status
+        response.url = url
+        response._content = json.dumps({"error": message}).encode()
+        error = RuntimeError("Error while processing question url: https://www.metaculus.com/questions/46846")
+        error.__cause__ = requests.HTTPError(message, response=response)
+        return error
+
+    def test_closed_forecast_is_skipped_without_failing_run(self):
+        forecast = AsyncMock(return_value=[self.forecast_error()])
+        with patch.object(main.FallTemplateBot2026, "forecast_on_tournament", forecast), patch.object(main, "check_environment"), patch("sys.argv", ["main.py"]), contextlib.redirect_stdout(io.StringIO()), self.assertLogs(main.logger, level="INFO") as logs:
+            main.run_with_budget()
+        self.assertTrue(any("Skipping question closed before forecast submission" in line for line in logs.output))
+
+    def test_other_forecast_errors_still_fail_run(self):
+        errors = [self.forecast_error(status=status) for status in (400, 403, 404, 429, 500)]
+        errors += [self.forecast_error(message="Method not allowed"), self.forecast_error(url="https://www.metaculus.com/api/comments/"), self.forecast_error(url="https://example.com/api/questions/forecast/"), RuntimeError("already closed to forecasting")]
+        for error in errors:
+            with self.subTest(error=error), patch.object(main.FallTemplateBot2026, "forecast_on_tournament", AsyncMock(return_value=[self.forecast_error(), error])), patch.object(main, "check_environment"), patch("sys.argv", ["main.py"]), contextlib.redirect_stdout(io.StringIO()), self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "1 errors occurred while forecasting"):
+                main.run_with_budget()
+
+    def test_malformed_closed_responses_are_not_skips(self):
+        for body in (b"not json", b"[]", b'{"error": null}'):
+            error = self.forecast_error()
+            error.__cause__.response._content = body
+            self.assertFalse(main._is_closed_forecast_error(error))
+        error = requests.HTTPError("Question 47104 is already closed to forecasting !")
+        self.assertFalse(main._is_closed_forecast_error(error))
 
     def test_default_budget_is_one_dollar(self):
         def check_budget():
