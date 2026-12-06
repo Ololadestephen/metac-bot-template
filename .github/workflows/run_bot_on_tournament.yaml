@@ -2,6 +2,11 @@ name: Forecast on new AI tournament questions
 
 on:
   workflow_dispatch:
+    inputs:
+      chained:
+        description: Wait for the MiniBench environment timer before forecasting
+        type: boolean
+        default: false
   schedule:
     - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
 
@@ -13,8 +18,19 @@ concurrency:
 
 # Daily job to run the simple forecast bot
 jobs:
+  chain_wait:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.chained }}
+    environment: minibench-wait
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Environment wait completed
+        run: echo "MiniBench environment wait completed"
   forecast_job:
-    timeout-minutes: 45
+    needs: chain_wait
+    if: ${{ !cancelled() && (needs.chain_wait.result == 'success' || needs.chain_wait.result == 'skipped') }}
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: write
@@ -56,10 +72,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          started_at=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq '.run_started_at')
-          wait_seconds=$(( $(date -d "$started_at" +%s) + 1200 - $(date +%s) ))
-          if (( wait_seconds > 0 )); then
-            sleep "$wait_seconds"
+          if ! wait_minutes=$(gh api "repos/$GH_REPO/environments/minibench-wait" --jq '[.protection_rules[]? | select(.type == "wait_timer") | .wait_timer] | max // 0'); then
+            echo "::warning::Cannot read minibench-wait environment; not chaining. Configure an 18-minute environment wait timer."
+            exit 0
           fi
-          gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH"
+          if [[ ! "$wait_minutes" =~ ^[0-9]+$ ]] || (( 10#$wait_minutes < 10 )); then
+            echo "::warning::minibench-wait must have a wait_timer of at least 10 minutes; not chaining. Configure an 18-minute timer."
+            exit 0
+          fi
+          gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH" -f chained=true
           
