@@ -28,20 +28,31 @@ class BotTests(unittest.TestCase):
                 if path.name == "run_bot_on_tournament.yaml":
                     self.assertEqual(set(triggers), {"workflow_dispatch", "schedule"})
                     self.assertEqual(triggers["schedule"], [{"cron": "7,27,47 * * * *"}])
+                    self.assertEqual(triggers["workflow_dispatch"]["inputs"]["chained"]["type"], "boolean")
+                    self.assertEqual(triggers["workflow_dispatch"]["inputs"]["chained"]["default"], "false")
                     self.assertEqual(workflow["concurrency"], {"group": "${{ github.workflow }}", "cancel-in-progress": "false"})
                     run_step = next(step for step in workflow["jobs"]["forecast_job"]["steps"] if step.get("name") == "Run bot")
                     self.assertEqual(run_step["run"].strip(), "uv run python main.py")
                     self.assertEqual(run_step["env"]["MAX_LLM_COST_USD"], "1.0")
                     job = workflow["jobs"]["forecast_job"]
                     self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
-                    self.assertEqual(job["timeout-minutes"], "45")
+                    wait_job = workflow["jobs"]["chain_wait"]
+                    self.assertEqual(wait_job["if"], "${{ github.event_name == 'workflow_dispatch' && inputs.chained }}")
+                    self.assertEqual(wait_job["environment"], "minibench-wait")
+                    self.assertEqual(wait_job["timeout-minutes"], "2")
+                    self.assertEqual(job["needs"], "chain_wait")
+                    self.assertEqual(job["if"], "${{ !cancelled() && (needs.chain_wait.result == 'success' || needs.chain_wait.result == 'skipped') }}")
+                    self.assertEqual(job["timeout-minutes"], "40")
                     self.assertEqual(run_step["timeout-minutes"], "35")
                     chain = job["steps"][-1]
                     self.assertEqual(chain["name"], "Chain next MiniBench run")
                     self.assertEqual(chain["if"], "${{ always() && !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SELF_CHAIN != 'false' }}")
                     self.assertEqual(chain["env"]["GH_TOKEN"], "${{ github.token }}")
                     self.assertEqual(chain["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
-                    self.assertIn('gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH"', chain["run"])
+                    self.assertNotIn("sleep", chain["run"])
+                    self.assertIn('gh workflow run run_bot_on_tournament.yaml --ref "$DEFAULT_BRANCH" -f chained=true', chain["run"])
+                    self.assertIn('repos/$GH_REPO/environments/minibench-wait', chain["run"])
+                    self.assertIn('select(.type == "wait_timer")', chain["run"])
                 else:
                     self.assertEqual(set(triggers), {"workflow_dispatch"})
 
@@ -52,24 +63,22 @@ class BotTests(unittest.TestCase):
         stubs = '''
 gh() {
   if [[ "$1" == api ]]; then
-    printf '2026-11-30T23:30:00Z\\n'
+    if [[ "$TIMER" == missing ]]; then return 1; fi
+    printf '%s\\n' "$TIMER"
   else
     printf 'dispatch: %s\\n' "$*"
   fi
 }
-date() {
-  if [[ "$1" == -d ]]; then printf '1000\\n'; else printf '%s\\n' "$NOW"; fi
-}
-sleep() { printf 'wait: %s\\n' "$1"; }
 '''
-        for now, wait in ((1100, "wait: 1100"), (2300, None)):
-            with self.subTest(now=now):
-                result = subprocess.run(["bash", "-e", "-o", "pipefail"], input=stubs + script, text=True, capture_output=True, env={**os.environ, "NOW": str(now), "GH_REPO": "owner/repo", "GITHUB_RUN_ID": "123", "DEFAULT_BRANCH": "main"}, check=True)
-                if wait:
-                    self.assertIn(wait, result.stdout)
+        for timer in ("missing", "0", "9", "invalid", "10", "18"):
+            with self.subTest(timer=timer):
+                result = subprocess.run(["bash", "-e", "-o", "pipefail"], input=stubs + script, text=True, capture_output=True, env={**os.environ, "TIMER": timer, "GH_REPO": "owner/repo", "DEFAULT_BRANCH": "main"}, check=True)
+                if timer in ("10", "18"):
+                    self.assertIn("dispatch: workflow run run_bot_on_tournament.yaml --ref main -f chained=true", result.stdout)
+                    self.assertNotIn("::warning::", result.stdout)
                 else:
-                    self.assertNotIn("wait:", result.stdout)
-                self.assertIn("dispatch: workflow run run_bot_on_tournament.yaml --ref main", result.stdout)
+                    self.assertNotIn("dispatch:", result.stdout)
+                    self.assertIn("::warning::", result.stdout)
 
     @staticmethod
     def forecast_error(status=405, message="Question 47104 is already closed to forecasting !", url="https://www.metaculus.com/api/questions/forecast/"):
